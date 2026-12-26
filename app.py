@@ -1,7 +1,12 @@
 import os
 from flask import Flask, request, jsonify, render_template_string
 from instagrapi import Client
-from instagrapi.exceptions import LoginRequired, MediaNotFound, ChallengeRequired
+from instagrapi.exceptions import (
+    LoginRequired,
+    MediaNotFound,
+    ChallengeRequired,
+    RateLimitError,
+)
 
 app = Flask(__name__)
 
@@ -54,17 +59,29 @@ def comment():
 
     try:
         cl = make_client(sessionid)
-        media_id = cl.media_id_from_url(url)          # raises ValueError if bad URL
+
+        # URL -> pk -> compound media id (what media_comment expects)
+        try:
+            media_pk = cl.media_pk_from_url(url)
+        except ValueError:
+            return jsonify(ok=False, error="Could not parse a media ID from that URL"), 400
+
+        media_id = cl.media_id(media_pk)
         res = cl.media_comment(media_id, text)
-        return jsonify(ok=True, media_id=media_id, comment_id=str(res.pk))
-    except ValueError:
-        return jsonify(ok=False, error="Could not parse a media ID from that URL"), 400
+
+        return jsonify(ok=True, media_pk=media_pk, comment_id=str(res.pk))
+
     except LoginRequired:
         return jsonify(ok=False, error="sessionid is invalid or expired"), 401
     except ChallengeRequired:
-        return jsonify(ok=False, error="Instagram wants a challenge — confirm in the app, then retry"), 403
+        return jsonify(
+            ok=False,
+            error="Instagram wants a challenge — confirm it in the app, then retry",
+        ), 403
     except MediaNotFound:
         return jsonify(ok=False, error="Post not found or private"), 404
+    except RateLimitError:
+        return jsonify(ok=False, error="Rate limited — slow down and retry later"), 429
     except Exception as e:
         return jsonify(ok=False, error=str(e), type=type(e).__name__), 500
 
