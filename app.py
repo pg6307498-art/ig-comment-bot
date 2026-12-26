@@ -204,6 +204,73 @@ document.getElementById('f').onsubmit = async (e) => {
 };
 </script>
 """
+COMMENT_ENDPOINTS = (
+    "https://www.instagram.com/api/v1/media/{mid}/comment/",
+    "https://www.instagram.com/api/v1/web/comments/{mid}/add/",
+)
 
+
+def _is_html(resp) -> bool:
+    ct = resp.headers.get("Content-Type", "")
+    return "text/html" in ct or resp.text.lstrip().startswith("<!DOCTYPE")
+
+
+def _check(r, data, media_id, method, text, endpoint):
+    if r.status_code == 429:
+        raise BotError("rate limited by Instagram", 429,
+                       {"retry_after": r.headers.get("Retry-After", "unknown")})
+    if r.status_code == 401:
+        raise BotError("unauthorized — bad sessionid", 401, data)
+    if data.get("message") == "checkpoint_required":
+        raise BotError("checkpoint_required — open the app and verify", 403, data)
+    if data.get("message") == "feedback_required":
+        raise BotError("feedback_required — comment blocked, wait a few minutes", 429, data)
+    if r.status_code != 200 or data.get("status") not in (None, "ok"):
+        raise BotError(f"instagram rejected the comment ({r.status_code})", 502,
+                       {"media_id": media_id, "endpoint": endpoint, **data})
+
+    c = data.get("comment") or {}
+    return {"ok": True, "media_id": media_id, "resolved_via": method,
+            "endpoint": endpoint, "comment_id": c.get("pk"),
+            "comment_text": c.get("text", text)}
+
+
+def post_comment(sessionid: str, url: str, text: str) -> dict:
+    s = make_session(sessionid)
+    csrf = prime(s)
+    media_id, method = resolve_media_id(s, url)
+    log.info("resolved media_id=%s via %s", media_id, method)
+
+    last = None
+    for tmpl in COMMENT_ENDPOINTS:
+        endpoint = tmpl.format(mid=media_id)
+        r = s.post(
+            endpoint,
+            data={"comment_text": text},
+            headers={
+                "X-CSRFToken": csrf,
+                "X-IG-App-ID": IG_APP_ID,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": url,
+            },
+            timeout=30,
+        )
+        try:
+            data = r.json()
+        except ValueError:
+            data = {"raw": r.text[:200]}
+
+        if r.status_code == 404 and _is_html(r):
+            log.warning("HTML 404 on %s — falling through", endpoint)
+            last = (endpoint, r, data)
+            continue
+        return _check(r, data, media_id, method, text, endpoint)
+
+    endpoint, r, data = last
+    raise BotError(
+        f"every comment endpoint returned 404 (media_id={media_id}, resolved via {method})",
+        502,
+        {"media_id": media_id, "endpoint": endpoint, "raw": data.get("raw")},
+    )
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
